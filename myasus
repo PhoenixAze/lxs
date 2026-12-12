@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# myasus - ASUS noutbuk idarəetmə aləti (batareya limiti + fan)
+set -e
+
+SELF="$(readlink -f "$0")"
+SVC_FILE="/etc/systemd/system/battery-charge-limit.service"
+GUARD_UNIT="myasus-fan-guard"
+BOOST_FILE="/sys/devices/platform/asus-nb-wmi/fan_boost_mode"
+
+SLOW_PWM=80        # 0-255 arası, "slow" üçün sürət
+SLOW_MAX_TEMP=80   # slow rejimində bu temperaturdan sonra avtomatik auto-ya keçir
+NO_MAX_TEMP=70     # "no" rejimində bu temperaturdan sonra avtomatik auto-ya keçir
+
+usage() {
+  cat <<'USAGE'
+İstifadə:
+  myasus -batterylimit <50-100>   Batareya doldurma limiti
+  myasus -fan no                  Fanı dayandırır (təhlükəsizlik nəzarəti ilə)
+  myasus -fan slow                Fan aşağı sürətdə
+  myasus -fan auto                BIOS-un təyin etdiyi kimi
+  myasus -status                  Cari vəziyyət
+USAGE
+  exit 1
+}
+
+[ $# -ge 1 ] || usage
+
+# Root lazımdır
+if [ "$EUID" -ne 0 ]; then
+  exec sudo "$SELF" "$@"
+fi
+
+# ---------- Köməkçi funksiyalar ----------
+
+find_bat() {
+  for b in /sys/class/power_supply/BAT*; do
+    if [ -e "$b/charge_control_end_threshold" ]; then
+      echo "$b/charge_control_end_threshold"
+      return 0
+    fi
+  done
+  return 1
+}
+
+find_fan_hwmon() {
+  for h in /sys/devices/platform/asus-nb-wmi/hwmon/hwmon* /sys/class/hwmon/hwmon*; do
+    [ -e "$h/pwm1_enable" ] || continue
+    case "$h" in
+      /sys/devices/platform/asus-nb-wmi/*) echo "$h"; return 0 ;;
+      *) [ "$(cat "$h/name" 2>/dev/null)" = "asus" ] && { echo "$h"; return 0; } ;;
+    esac
+  done
+  return 1
+}
+
+max_temp() {
+  local m=0 t f
+  for f in /sys/class/thermal/thermal_zone*/temp; do
+    [ -r "$f" ] || continue
+    t=$(cat "$f" 2>/dev/null || echo 0)
+    if [ "$t" -gt "$m" ]; then m=$t; fi
+  done
+  m=$((m / 1000))
+  # GPU temperaturu da nəzərə alınır (nvidia-smi varsa)
+  if command -v nvidia-smi >/dev/null 2>&1; then
+    local g
+    g="$(nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader 2>/dev/null | head -n1 || true)"
+    if [[ "$g" =~ ^[0-9]+$ ]] && [ "$g" -gt "$m" ]; then m=$g; fi
+  fi
+  echo "$m"
+}
+
+stop_guard() {
+  systemctl stop "$GUARD_UNIT.service" >/dev/null 2>&1 || true
+}
+
+start_guard() {
+  stop_guard
+  systemd-run --unit="$GUARD_UNIT" --collect "$SELF" __guard "$1" >/dev/null
+}
+
+# ---------- Batareya ----------
+
+set_battery() {
+  local limit="$1" sys_file
+  if ! [[ "$limit" =~ ^[0-9]+$ ]] || [ "$limit" -lt 50 ] || [ "$limit" -gt 100 ]; then
+    echo "Xəta: Limit 50 ilə 100 arasında tam ədəd olmalıdır."
+    exit 1
+  fi
+  sys_file="$(find_bat)" || { echo "Xəta: batareya limit faylı tapılmadı."; exit 1; }
+
+  echo "$limit" > "$sys_file"
+
+  cat > "$SVC_FILE" <<SERVICE_EOF
+[Unit]
+Description=Set battery charge limit to ${limit}%
+After=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'echo ${limit} > ${sys_file}'
+
+[Install]
+WantedBy=multi-user.target
+SERVICE_EOF
+
+  systemctl daemon-reload
+  systemctl enable battery-charge-limit.service >/dev/null 2>&1
+  echo "Batareya limiti $limit% olaraq təyin edildi."
+}
+
+# ---------- Fan ----------
+
+fan_auto() {
+  local h ok=0
+  stop_guard
+  if h="$(find_fan_hwmon)"; then
+    echo 2 > "$h/pwm1_enable" && ok=1
+  fi
+  if [ -w "$BOOST_FILE" ]; then
+    echo 0 > "$BOOST_FILE" && ok=1
+  fi
+  if [ "$ok" -eq 1 ]; then
+    echo "Fan: auto (BIOS idarə edir)."
+  else
+    echo "Xəta: bu noutbukda fan idarəetməsi tapılmadı (asus-nb-wmi dəstəyi yoxdur)."
+    exit 1
+  fi
+}
+
+fan_manual() {
+  # $1 = pwm (0-255), $2 = təhlükəsizlik temperaturu, $3 = ad
+  local pwm="$1" limit="$2" name="$3" h
+  if h="$(find_fan_hwmon)"; then
+    echo 1 > "$h/pwm1_enable"
+    echo "$pwm" > "$h/pwm1"
+    start_guard "$limit"
+    echo "Fan: $name. Temperatur ${limit}°C-ə çatsa avtomatik auto-ya qayıdacaq."
+    return 0
+  fi
+  return 1
+}
+
+fan_slow() {
+  if fan_manual "$SLOW_PWM" "$SLOW_MAX_TEMP" "slow"; then return; fi
+  if [ -w "$BOOST_FILE" ]; then
+    echo 2 > "$BOOST_FILE"   # 2 = silent
+    echo "Fan: slow (silent rejimi)."
+    return
+  fi
+  echo "Xəta: bu noutbukda fan idarəetməsi tapılmadı."
+  exit 1
+}
+
+fan_no() {
+  if fan_manual 0 "$NO_MAX_TEMP" "dayandırıldı"; then return; fi
+  echo "Xəta: bu noutbukda fanı tam dayandırmaq dəstəklənmir (pwm1 yoxdur)."
+  exit 1
+}
+
+# Arxa planda işləyən təhlükəsizlik nəzarətçisi
+guard() {
+  local limit="$1" h
+  h="$(find_fan_hwmon)" || exit 0
+  while true; do
+    sleep 5
+    if [ "$(max_temp)" -ge "$limit" ]; then
+      echo 2 > "$h/pwm1_enable"
+      exit 0
+    fi
+  done
+}
+
+# ---------- Status ----------
+
+status() {
+  local b h
+  if b="$(find_bat)"; then echo "Batareya limiti: $(cat "$b")%"; fi
+  if h="$(find_fan_hwmon)"; then
+    echo "Fan rejimi (pwm1_enable): $(cat "$h/pwm1_enable")  [1=manual, 2=auto]"
+    [ -r "$h/pwm1" ] && echo "Fan pwm: $(cat "$h/pwm1")/255"
+    if r="$(cat "$h/fan1_input" 2>/dev/null)"; then
+      echo "Fan sürəti: $r RPM"
+    else
+      echo "Fan sürəti: oxunmur (manual rejimdə sürücü RPM vermir)"
+    fi
+  else
+    echo "Fan idarəetməsi: tapılmadı"
+  fi
+  [ -r "$BOOST_FILE" ] && echo "fan_boost_mode: $(cat "$BOOST_FILE")  [0=normal, 1=overboost, 2=silent]"
+  echo "Temperatur: $(max_temp)°C"
+}
+
+# ---------- Giriş ----------
+
+case "$1" in
+  -batterylimit)
+    [ -n "$2" ] || usage
+    set_battery "$2"
+    ;;
+  -fan)
+    case "$2" in
+      no)   fan_no ;;
+      slow) fan_slow ;;
+      auto) fan_auto ;;
+      *)    usage ;;
+    esac
+    ;;
+  -status) status ;;
+  __guard) guard "$2" ;;
+  *) usage ;;
+esac
