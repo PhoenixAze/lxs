@@ -5,7 +5,7 @@ Universal Linux hardware and system control CLI (`bash`), built to manage batter
 ## Installation
 
 ```bash
-git clone https://github.com/PhoenixAze/mypc.git lxs
+git clone https://github.com/PhoenixAze/lxs.git
 cd lxs
 chmod +x lxs install.sh
 ./install.sh
@@ -46,7 +46,7 @@ chmod +x lxs install.sh
 If you no longer have the cloned folder, clone it fresh and reinstall:
 
 ```bash
-git clone https://github.com/PhoenixAze/mypc.git lxs
+git clone https://github.com/PhoenixAze/lxs.git
 cd lxs
 chmod +x lxs install.sh
 ./install.sh   # or ./install.sh --user
@@ -57,8 +57,6 @@ Verify the updated version:
 ```bash
 lxs --version
 ```
-
-> **Upgrading from older `mypc` installs:** remove the old binary if it is still on your system (`sudo rm -f /usr/local/bin/mypc` and/or `rm -f ~/.local/bin/mypc`).
 
 ## Quick Start
 
